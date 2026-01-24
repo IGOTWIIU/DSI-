@@ -32,7 +32,7 @@
         <!-- TRANSMITTER -->
         <div class="section">
             <h2>TX (Trasmettitore)</h2>
-            <canvas id="txCanvas" width="64" height="48"></canvas>
+            <canvas id="txCanvas" width="32" height="24"></canvas>
             <div class="progress-container" id="txProgressContainer">
                 <div class="progress-bar" id="txProgressBar"></div>
             </div>
@@ -46,7 +46,7 @@
         <!-- RECEIVER -->
         <div class="section">
             <h2>RX (Ricevitore)</h2>
-            <canvas id="rxCanvas" width="64" height="48"></canvas>
+            <canvas id="rxCanvas" width="32" height="24"></canvas>
             <div class="percentage" id="rxPercentage">0%</div>
             <div class="status" id="rxStatus">In attesa...</div>
             <div class="controls">
@@ -59,9 +59,9 @@
 
     <script>
         // Costanti
-        const WIDTH = 32; // Ridotto ulteriormente per garantire 3s con DSP funzionante
+        const WIDTH = 32;
         const HEIGHT = 24;
-        const BAUD_RATE = 5500; // Baud rate realistico per audio
+        const BAUD_RATE = 5500;
         const FREQ_0 = 8000;
         const FREQ_1 = 12000;
 
@@ -215,7 +215,13 @@
             if (rxAudioCtx.state === 'suspended') rxAudioCtx.resume();
 
             try {
-                rxStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                rxStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: false
+                    }
+                });
                 const source = rxAudioCtx.createMediaStreamSource(rxStream);
                 // Usiamo ScriptProcessor per compatibilità e semplicità nel file singolo
                 const processor = rxAudioCtx.createScriptProcessor(2048, 1, 1);
@@ -236,27 +242,39 @@
                 let lastSample = 0;
                 const samplesPerBit = rxAudioCtx.sampleRate / BAUD_RATE;
 
+                let lastBit = 0;
                 processor.onaudioprocess = (e) => {
                     if (!isReceiving) return;
                     const data = e.inputBuffer.getChannelData(0);
 
                     for (let i = 0; i < data.length; i++) {
                         const prevSample = (i === 0) ? lastSample : data[i-1];
-                        if (data[i] > 0 && prevSample <= 0) {
+                        // Rilevamento passaggio per lo zero con isteresi minima
+                        if (data[i] > 0.01 && prevSample <= 0.01) {
                             const period = (i + totalSamples) - lastCross;
                             const freq = rxAudioCtx.sampleRate / period;
                             lastCross = i + totalSamples;
-                            if (freq > (FREQ_0 + FREQ_1)/4 && freq < FREQ_1 * 1.5) currentFreqs.push(freq);
+                            // Filtro frequenze plausibili
+                            if (freq > FREQ_0 * 0.5 && freq < FREQ_1 * 1.5) {
+                                currentFreqs.push(freq);
+                            }
                         }
 
                         bitSamples++;
                         if (bitSamples >= samplesPerBit) {
+                            let bit;
                             if (currentFreqs.length > 0) {
                                 const avgFreq = currentFreqs.reduce((a, b) => a + b, 0) / currentFreqs.length;
-                                rxBuffer.push(avgFreq > (FREQ_0 + FREQ_1)/2 ? 1 : 0);
+                                bit = avgFreq > (FREQ_0 + FREQ_1)/2 ? 1 : 0;
+                                lastBit = bit;
                                 currentFreqs = [];
-                                detectAndDecode();
+                            } else {
+                                // Se non sentiamo nulla, manteniamo l'ultimo bit (holding)
+                                bit = lastBit;
                             }
+                            rxBuffer.push(bit);
+                            if (rxBuffer.length > 50000) rxBuffer.shift(); // Evita overflow
+                            detectAndDecode();
                             bitSamples -= samplesPerBit;
                         }
                     }
@@ -306,6 +324,24 @@
 
             if (rxBuffer.length >= totalExpected) {
                 let bitIdx = 0;
+                // Cerca il Frame Start Marker (11110000)
+                let foundStart = false;
+                while(bitIdx < rxBuffer.length - 24) {
+                    if (pullBits(bitIdx, 8) === 0xF0) {
+                        foundStart = true;
+                        bitIdx += 8;
+                        break;
+                    }
+                    bitIdx++;
+                }
+
+                if (!foundStart) {
+                    rxStatus.textContent = "Errore: Frame Start non trovato.";
+                    isDecoding = false;
+                    rxBuffer = [];
+                    return;
+                }
+
                 const w = pullBits(bitIdx, 8);
                 bitIdx += 8;
                 const h = pullBits(bitIdx, 8);
@@ -378,6 +414,9 @@
 
             // Preamble di sincronizzazione (64 bit alternati per alta velocità)
             for (let i = 0; i < 64; i++) bitstream.push(i % 2);
+
+            // Frame Start Marker (11110000)
+            pushBits(0xF0, 8);
 
             // Header: Width (8 bits), Height (8 bits)
             pushBits(WIDTH, 8);
