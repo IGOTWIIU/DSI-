@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FSSTV Digital - Jules Edition</title>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #121212; color: #e0e0e0; display: flex; flex-direction: column; align-items: center; margin: 0; padding: 20px; }
+        .container { display: flex; gap: 40px; flex-wrap: wrap; justify-content: center; }
+        .section { background: #1e1e1e; padding: 20px; border-radius: 12px; border: 1px solid #333; width: 350px; }
+        h1 { color: #00e676; margin-bottom: 30px; }
+        h2 { border-bottom: 1px solid #333; padding-bottom: 10px; margin-top: 0; }
+        canvas { background: #000; width: 100%; border-radius: 8px; image-rendering: pixelated; }
+        .controls { display: flex; flex-direction: column; gap: 10px; margin-top: 20px; }
+        button { padding: 12px; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; transition: background 0.3s; }
+        .btn-tx { background: #d32f2f; color: white; }
+        .btn-tx:hover { background: #b71c1c; }
+        .btn-rx { background: #1976d2; color: white; }
+        .btn-rx:hover { background: #1565c0; }
+        .btn-stop { background: #616161; color: white; }
+        .progress-container { width: 100%; background: #333; height: 10px; border-radius: 5px; margin-top: 10px; overflow: hidden; display: none; }
+        .progress-bar { width: 0%; height: 100%; background: #00e676; transition: width 0.1s; }
+        .status { margin-top: 10px; font-size: 0.8em; color: #aaa; min-height: 1.2em; }
+    </style>
+</head>
+<body>
+    <h1>FSSTV DIGITAL SYSTEM</h1>
+    <div class="container">
+        <!-- TRANSMITTER -->
+        <div class="section">
+            <h2>TX (Trasmettitore)</h2>
+            <canvas id="txCanvas" width="160" height="120"></canvas>
+            <div class="progress-container" id="txProgressContainer">
+                <div class="progress-bar" id="txProgressBar"></div>
+            </div>
+            <div class="status" id="txStatus">Pronto.</div>
+            <div class="controls">
+                <button class="btn-tx" id="btnTx">AVVIA TX (CONVERTI)</button>
+                <button class="btn-stop" id="btnStopTx">STOP TRANSMISSION</button>
+            </div>
+        </div>
+
+        <!-- RECEIVER -->
+        <div class="section">
+            <h2>RX (Ricevitore)</h2>
+            <canvas id="rxCanvas" width="160" height="120"></canvas>
+            <div class="status" id="rxStatus">In attesa...</div>
+            <div class="controls">
+                <button class="btn-rx" id="btnRx">AVVIA RX</button>
+                <button class="btn-stop" id="btnStopRx">STOP RX</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Costanti
+        const WIDTH = 160;
+        const HEIGHT = 120;
+
+        // Elementi DOM
+        const txCanvas = document.getElementById('txCanvas');
+        const rxCanvas = document.getElementById('rxCanvas');
+        const txCtx = txCanvas.getContext('2d');
+        const rxCtx = rxCanvas.getContext('2d');
+        const btnTx = document.getElementById('btnTx');
+        const btnStopTx = document.getElementById('btnStopTx');
+        const btnRx = document.getElementById('btnRx');
+        const btnStopRx = document.getElementById('btnStopRx');
+        const txStatus = document.getElementById('txStatus');
+        const rxStatus = document.getElementById('rxStatus');
+        const txProgressContainer = document.getElementById('txProgressContainer');
+        const txProgressBar = document.getElementById('txProgressBar');
+
+        // Stato
+        let isTransmitting = false;
+        let isReceiving = false;
+        let bitstream = [];
+
+        // Stato RX
+        let rxAudioCtx;
+        let rxStream;
+        let rxBuffer = [];
+        let lastFreq = 0;
+        let bitWindow = [];
+
+        // Inizializzazione
+        window.onload = () => {
+            console.log("FSSTV System Initialized");
+            drawTestPattern();
+            selfTest();
+        };
+
+        function selfTest() {
+            const testVal = 0xA5;
+            const savedBitstream = bitstream;
+            bitstream = [];
+            pushBits(testVal, 8);
+            const savedRxBuffer = rxBuffer;
+            rxBuffer = bitstream;
+            const pulled = pullBits(0, 8);
+            console.log(`Self-test: push ${testVal.toString(16)}, pull ${pulled.toString(16)} - ${testVal === pulled ? "SUCCESS" : "FAILED"}`);
+            bitstream = savedBitstream;
+            rxBuffer = savedRxBuffer;
+        }
+
+        // Event Listeners
+        btnRx.onclick = () => {
+            if (!isReceiving) {
+                startReceiver();
+            }
+        };
+
+        btnStopRx.onclick = () => {
+            isReceiving = false;
+            if (rxStream) {
+                rxStream.getTracks().forEach(track => track.stop());
+            }
+            rxStatus.textContent = "RX fermato.";
+            rxCtx.clearRect(0, 0, WIDTH, HEIGHT);
+        };
+
+        btnTx.onclick = () => {
+            if (!isTransmitting) {
+                isTransmitting = true;
+                convertToDigital();
+            }
+        };
+
+        btnStopTx.onclick = () => {
+            isTransmitting = false;
+            stopTransmission();
+            txStatus.textContent = "Trasmissione interrotta.";
+        };
+
+        // Audio TX
+        let audioCtx;
+        let oscillator;
+        let gainNode;
+        let nextBitTime = 0;
+        let bitIndex = 0;
+
+        function startTransmission() {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+
+            oscillator = audioCtx.createOscillator();
+            gainNode = audioCtx.createGain();
+            oscillator.type = 'sine';
+            gainNode.gain.value = 0.1;
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+
+            bitIndex = 0;
+            nextBitTime = audioCtx.currentTime + 0.1;
+            oscillator.start(nextBitTime);
+
+            scheduleNextBits();
+        }
+
+        function scheduleNextBits() {
+            if (!isTransmitting) return;
+
+            const now = audioCtx.currentTime;
+            const baudRate = 1200;
+            const bitDuration = 1 / baudRate;
+
+            while (nextBitTime < now + 0.2) {
+                const bit = bitstream[bitIndex];
+                const freq = bit === 1 ? 2400 : 1200;
+                oscillator.frequency.setValueAtTime(freq, nextBitTime);
+
+                nextBitTime += bitDuration;
+                bitIndex++;
+                if (bitIndex >= bitstream.length) bitIndex = 0;
+            }
+
+            txStatus.textContent = `Inviando pacchetto digitale...`;
+            setTimeout(scheduleNextBits, 50);
+        }
+
+        function stopTransmission() {
+            isTransmitting = false;
+            if (oscillator) {
+                oscillator.stop();
+                oscillator.disconnect();
+                oscillator = null;
+            }
+        }
+
+        // Audio RX
+        async function startReceiver() {
+            if (!rxAudioCtx) rxAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (rxAudioCtx.state === 'suspended') rxAudioCtx.resume();
+
+            try {
+                rxStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                const source = rxAudioCtx.createMediaStreamSource(rxStream);
+                // Usiamo ScriptProcessor per compatibilità e semplicità nel file singolo
+                const processor = rxAudioCtx.createScriptProcessor(2048, 1, 1);
+
+                source.connect(processor);
+                processor.connect(rxAudioCtx.destination);
+
+                isReceiving = true;
+                rxStatus.textContent = "Ricezione in corso (Sintonizzazione...)";
+                rxBuffer = [];
+
+                let sampleCounter = 0;
+                let lastCross = 0;
+                let currentFreqs = [];
+
+                let totalSamples = 0;
+                let bitSamples = 0;
+                let lastSample = 0;
+                const samplesPerBit = rxAudioCtx.sampleRate / 1200;
+
+                processor.onaudioprocess = (e) => {
+                    if (!isReceiving) return;
+                    const data = e.inputBuffer.getChannelData(0);
+
+                    for (let i = 0; i < data.length; i++) {
+                        const prevSample = (i === 0) ? lastSample : data[i-1];
+                        if (data[i] > 0 && prevSample <= 0) {
+                            const period = (i + totalSamples) - lastCross;
+                            const freq = rxAudioCtx.sampleRate / period;
+                            lastCross = i + totalSamples;
+                            if (freq > 800 && freq < 3200) currentFreqs.push(freq);
+                        }
+
+                        bitSamples++;
+                        if (bitSamples >= samplesPerBit) {
+                            if (currentFreqs.length > 0) {
+                                const avgFreq = currentFreqs.reduce((a, b) => a + b, 0) / currentFreqs.length;
+                                rxBuffer.push(avgFreq > 1800 ? 1 : 0);
+                                currentFreqs = [];
+                                detectAndDecode();
+                            }
+                            bitSamples -= samplesPerBit;
+                        }
+                    }
+                    lastSample = data[data.length - 1];
+                    totalSamples += data.length;
+                };
+
+            } catch (err) {
+                rxStatus.textContent = "Errore RX: " + err.message;
+            }
+        }
+
+        let isDecoding = false;
+        function detectAndDecode() {
+            if (isDecoding) return;
+
+            // Cerca il preambolo 010101... (32 bit)
+            if (rxBuffer.length > 64) {
+                // Semplificato: se troviamo una sequenza di alternanza, iniziamo
+                let foundSync = false;
+                for (let i = 0; i < rxBuffer.length - 32; i++) {
+                    let match = 0;
+                    for (let j = 0; j < 32; j++) {
+                        if (rxBuffer[i+j] === j % 2) match++;
+                    }
+                    if (match > 28) { // Tolleranza rumore
+                        rxBuffer = rxBuffer.slice(i + 32);
+                        isDecoding = true;
+                        rxStatus.textContent = "Sincronizzato! Ricezione immagine...";
+                        decodeImage();
+                        break;
+                    }
+                }
+                if (!isDecoding && rxBuffer.length > 500) rxBuffer.shift();
+            }
+        }
+
+        function decodeImage() {
+            if (!isDecoding || !isReceiving) return;
+
+            const expectedHeaderBits = 16;
+            const expectedDataBits = WIDTH * HEIGHT * 12;
+            const totalExpected = expectedHeaderBits + expectedDataBits;
+
+            if (rxBuffer.length >= totalExpected) {
+                let bitIdx = 0;
+                const w = pullBits(bitIdx, 8);
+                bitIdx += 8;
+                const h = pullBits(bitIdx, 8);
+                bitIdx += 8;
+
+                if (w === WIDTH && h === HEIGHT) {
+                    const imgData = rxCtx.createImageData(w, h);
+                    for (let i = 0; i < imgData.data.length; i += 4) {
+                        const r = pullBits(bitIdx, 4) * 16;
+                        const g = pullBits(bitIdx + 4, 4) * 16;
+                        const b = pullBits(bitIdx + 8, 4) * 16;
+
+                        imgData.data[i] = r;
+                        imgData.data[i+1] = g;
+                        imgData.data[i+2] = b;
+                        imgData.data[i+3] = 255;
+                        bitIdx += 12;
+                    }
+                    rxCtx.putImageData(imgData, 0, 0);
+                    rxStatus.textContent = "Immagine Ricevuta!";
+                } else {
+                    rxStatus.textContent = "Errore pacchetto corrotto.";
+                }
+
+                isDecoding = false;
+                rxBuffer = [];
+            } else {
+                rxStatus.textContent = `Ricezione: ${Math.floor(rxBuffer.length / totalExpected * 100)}%`;
+                setTimeout(decodeImage, 100);
+            }
+        }
+
+        function pullBits(start, count) {
+            let val = 0;
+            for (let i = 0; i < count; i++) {
+                val = (val << 1) | (rxBuffer[start + i] || 0);
+            }
+            return val;
+        }
+
+        // Encoder
+        async function convertToDigital() {
+            txStatus.textContent = "Conversione in corso...";
+            txProgressContainer.style.display = "block";
+            txProgressBar.style.width = "0%";
+
+            const imageData = txCtx.getImageData(0, 0, WIDTH, HEIGHT).data;
+            bitstream = [];
+
+            // Preamble di sincronizzazione (32 bit alternati)
+            for (let i = 0; i < 32; i++) bitstream.push(i % 2);
+
+            // Header: Width (8 bits), Height (8 bits)
+            pushBits(WIDTH, 8);
+            pushBits(HEIGHT, 8);
+
+            for (let i = 0; i < imageData.length; i += 4) {
+                // R, G, B - converti a 4 bit (12 bit per pixel)
+                const r = Math.floor(imageData[i] / 16);
+                const g = Math.floor(imageData[i+1] / 16);
+                const b = Math.floor(imageData[i+2] / 16);
+
+                pushBits(r, 4);
+                pushBits(g, 4);
+                pushBits(b, 4);
+
+                if (i % (WIDTH * 10) === 0) {
+                    const progress = (i / imageData.length) * 100;
+                    txProgressBar.style.width = progress + "%";
+                    await new Promise(r => setTimeout(r, 1));
+                }
+            }
+
+            txProgressBar.style.width = "100%";
+            txStatus.textContent = "Conversione completata. Trasmissione...";
+            setTimeout(() => {
+                txProgressContainer.style.display = "none";
+                if (isTransmitting) startTransmission();
+            }, 500);
+        }
+
+        function pushBits(value, count) {
+            for (let i = count - 1; i >= 0; i--) {
+                bitstream.push((value >> i) & 1);
+            }
+        }
+
+        function drawTestPattern() {
+            // Color bars
+            const colors = ['#ffffff', '#ffff00', '#00ffff', '#00ff00', '#ff00ff', '#ff0000', '#0000ff', '#000000'];
+            const barWidth = WIDTH / colors.length;
+            for (let i = 0; i < colors.length; i++) {
+                txCtx.fillStyle = colors[i];
+                txCtx.fillRect(i * barWidth, 0, barWidth, HEIGHT);
+            }
+
+            // 16-bit Circle (16 colors segments)
+            const centerX = WIDTH / 2;
+            const centerY = HEIGHT / 2;
+            const radius = 35;
+
+            for (let i = 0; i < 16; i++) {
+                const angleStart = (i * Math.PI * 2) / 16;
+                const angleEnd = ((i + 1) * Math.PI * 2) / 16;
+                txCtx.beginPath();
+                txCtx.moveTo(centerX, centerY);
+                txCtx.arc(centerX, centerY, radius, angleStart, angleEnd);
+                txCtx.closePath();
+                const hue = (i * 360) / 16;
+                txCtx.fillStyle = `hsl(${hue}, 100%, 50%)`;
+                txCtx.fill();
+                txCtx.strokeStyle = "rgba(255,255,255,0.3)";
+                txCtx.stroke();
+            }
+
+            // Outer white circle
+            txCtx.beginPath();
+            txCtx.arc(centerX, centerY, radius, 0, Math.PI * 2);
+            txCtx.strokeStyle = "#fff";
+            txCtx.lineWidth = 2;
+            txCtx.stroke();
+        }
+    </script>
+</body>
+</html>
