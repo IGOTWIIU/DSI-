@@ -21,6 +21,9 @@
         .progress-container { width: 100%; background: #333; height: 10px; border-radius: 5px; margin-top: 10px; overflow: hidden; display: none; }
         .progress-bar { width: 0%; height: 100%; background: #00e676; transition: width 0.1s; }
         .status { margin-top: 10px; font-size: 0.8em; color: #aaa; min-height: 1.2em; }
+        .percentage { font-size: 1.2em; font-weight: bold; color: #00e676; margin-top: 5px; }
+        .btn-erase { background: #ff9800; color: white; }
+        .btn-erase:hover { background: #f57c00; }
     </style>
 </head>
 <body>
@@ -29,7 +32,7 @@
         <!-- TRANSMITTER -->
         <div class="section">
             <h2>TX (Trasmettitore)</h2>
-            <canvas id="txCanvas" width="160" height="120"></canvas>
+            <canvas id="txCanvas" width="64" height="48"></canvas>
             <div class="progress-container" id="txProgressContainer">
                 <div class="progress-bar" id="txProgressBar"></div>
             </div>
@@ -43,19 +46,24 @@
         <!-- RECEIVER -->
         <div class="section">
             <h2>RX (Ricevitore)</h2>
-            <canvas id="rxCanvas" width="160" height="120"></canvas>
+            <canvas id="rxCanvas" width="64" height="48"></canvas>
+            <div class="percentage" id="rxPercentage">0%</div>
             <div class="status" id="rxStatus">In attesa...</div>
             <div class="controls">
                 <button class="btn-rx" id="btnRx">AVVIA RX</button>
                 <button class="btn-stop" id="btnStopRx">STOP RX</button>
+                <button class="btn-erase" id="btnErase">ERASE</button>
             </div>
         </div>
     </div>
 
     <script>
         // Costanti
-        const WIDTH = 160;
-        const HEIGHT = 120;
+        const WIDTH = 32; // Ridotto ulteriormente per garantire 3s con DSP funzionante
+        const HEIGHT = 24;
+        const BAUD_RATE = 5500; // Baud rate realistico per audio
+        const FREQ_0 = 8000;
+        const FREQ_1 = 12000;
 
         // Elementi DOM
         const txCanvas = document.getElementById('txCanvas');
@@ -66,6 +74,8 @@
         const btnStopTx = document.getElementById('btnStopTx');
         const btnRx = document.getElementById('btnRx');
         const btnStopRx = document.getElementById('btnStopRx');
+        const btnErase = document.getElementById('btnErase');
+        const rxPercentage = document.getElementById('rxPercentage');
         const txStatus = document.getElementById('txStatus');
         const rxStatus = document.getElementById('rxStatus');
         const txProgressContainer = document.getElementById('txProgressContainer');
@@ -119,6 +129,14 @@
             rxCtx.clearRect(0, 0, WIDTH, HEIGHT);
         };
 
+        btnErase.onclick = () => {
+            rxCtx.clearRect(0, 0, WIDTH, HEIGHT);
+            rxPercentage.textContent = "0%";
+            rxBuffer = [];
+            isDecoding = false;
+            rxStatus.textContent = "In attesa...";
+        };
+
         btnTx.onclick = () => {
             if (!isTransmitting) {
                 isTransmitting = true;
@@ -130,6 +148,7 @@
             isTransmitting = false;
             stopTransmission();
             txStatus.textContent = "Trasmissione interrotta.";
+            rxCtx.clearRect(0, 0, WIDTH, HEIGHT);
         };
 
         // Audio TX
@@ -161,20 +180,23 @@
             if (!isTransmitting) return;
 
             const now = audioCtx.currentTime;
-            const baudRate = 1200;
-            const bitDuration = 1 / baudRate;
+            const bitDuration = 1 / BAUD_RATE;
 
             while (nextBitTime < now + 0.2) {
                 const bit = bitstream[bitIndex];
-                const freq = bit === 1 ? 2400 : 1200;
+                const freq = bit === 1 ? FREQ_1 : FREQ_0;
                 oscillator.frequency.setValueAtTime(freq, nextBitTime);
 
                 nextBitTime += bitDuration;
                 bitIndex++;
-                if (bitIndex >= bitstream.length) bitIndex = 0;
+                if (bitIndex >= bitstream.length) {
+                    txStatus.textContent = "Trasmissione completata!";
+                    setTimeout(() => stopTransmission(), 500);
+                    return;
+                }
             }
 
-            txStatus.textContent = `Inviando pacchetto digitale...`;
+            txStatus.textContent = `Inviando pacchetto digitale (${Math.floor(bitIndex/bitstream.length*100)}%)...`;
             setTimeout(scheduleNextBits, 50);
         }
 
@@ -212,7 +234,7 @@
                 let totalSamples = 0;
                 let bitSamples = 0;
                 let lastSample = 0;
-                const samplesPerBit = rxAudioCtx.sampleRate / 1200;
+                const samplesPerBit = rxAudioCtx.sampleRate / BAUD_RATE;
 
                 processor.onaudioprocess = (e) => {
                     if (!isReceiving) return;
@@ -224,14 +246,14 @@
                             const period = (i + totalSamples) - lastCross;
                             const freq = rxAudioCtx.sampleRate / period;
                             lastCross = i + totalSamples;
-                            if (freq > 800 && freq < 3200) currentFreqs.push(freq);
+                            if (freq > (FREQ_0 + FREQ_1)/4 && freq < FREQ_1 * 1.5) currentFreqs.push(freq);
                         }
 
                         bitSamples++;
                         if (bitSamples >= samplesPerBit) {
                             if (currentFreqs.length > 0) {
                                 const avgFreq = currentFreqs.reduce((a, b) => a + b, 0) / currentFreqs.length;
-                                rxBuffer.push(avgFreq > 1800 ? 1 : 0);
+                                rxBuffer.push(avgFreq > (FREQ_0 + FREQ_1)/2 ? 1 : 0);
                                 currentFreqs = [];
                                 detectAndDecode();
                             }
@@ -251,17 +273,15 @@
         function detectAndDecode() {
             if (isDecoding) return;
 
-            // Cerca il preambolo 010101... (32 bit)
-            if (rxBuffer.length > 64) {
-                // Semplificato: se troviamo una sequenza di alternanza, iniziamo
-                let foundSync = false;
-                for (let i = 0; i < rxBuffer.length - 32; i++) {
+            // Cerca il preambolo 010101... (64 bit)
+            if (rxBuffer.length >= 64) {
+                for (let i = 0; i < rxBuffer.length - 64; i++) {
                     let match = 0;
-                    for (let j = 0; j < 32; j++) {
+                    for (let j = 0; j < 64; j++) {
                         if (rxBuffer[i+j] === j % 2) match++;
                     }
-                    if (match > 28) { // Tolleranza rumore
-                        rxBuffer = rxBuffer.slice(i + 32);
+                    if (match > 58) {
+                        rxBuffer = rxBuffer.slice(i + 64); // Rimuove tutto il preambolo
                         isDecoding = true;
                         rxStatus.textContent = "Sincronizzato! Ricezione immagine...";
                         decodeImage();
@@ -276,8 +296,13 @@
             if (!isDecoding || !isReceiving) return;
 
             const expectedHeaderBits = 16;
-            const expectedDataBits = WIDTH * HEIGHT * 12;
+            // Scanline marker (9 bits) + (Pixels * 3 components * 7 bits Hamming)
+            const bitsPerLine = 9 + (WIDTH * 3 * 7);
+            const expectedDataBits = HEIGHT * bitsPerLine;
             const totalExpected = expectedHeaderBits + expectedDataBits;
+
+            const progress = Math.min(100, Math.floor(rxBuffer.length / totalExpected * 100));
+            rxPercentage.textContent = progress + "%";
 
             if (rxBuffer.length >= totalExpected) {
                 let bitIdx = 0;
@@ -288,29 +313,50 @@
 
                 if (w === WIDTH && h === HEIGHT) {
                     const imgData = rxCtx.createImageData(w, h);
-                    for (let i = 0; i < imgData.data.length; i += 4) {
-                        const r = pullBits(bitIdx, 4) * 16;
-                        const g = pullBits(bitIdx + 4, 4) * 16;
-                        const b = pullBits(bitIdx + 8, 4) * 16;
+                    for (let y = 0; y < HEIGHT; y++) {
+                        bitIdx += 9; // Skip scanline marker
+                        for (let x = 0; x < WIDTH; x++) {
+                            const i = (y * WIDTH + x) * 4;
+                            const r = pullHamming74(bitIdx);
+                            const g = pullHamming74(bitIdx + 7);
+                            const b = pullHamming74(bitIdx + 14);
 
-                        imgData.data[i] = r;
-                        imgData.data[i+1] = g;
-                        imgData.data[i+2] = b;
-                        imgData.data[i+3] = 255;
-                        bitIdx += 12;
+                            imgData.data[i] = r * 16;
+                            imgData.data[i+1] = g * 16;
+                            imgData.data[i+2] = b * 16;
+                            imgData.data[i+3] = 255;
+                            bitIdx += 21;
+                        }
                     }
                     rxCtx.putImageData(imgData, 0, 0);
                     rxStatus.textContent = "Immagine Ricevuta!";
+                    rxPercentage.textContent = "100%";
                 } else {
                     rxStatus.textContent = "Errore pacchetto corrotto.";
                 }
 
                 isDecoding = false;
-                rxBuffer = [];
             } else {
-                rxStatus.textContent = `Ricezione: ${Math.floor(rxBuffer.length / totalExpected * 100)}%`;
+                rxStatus.textContent = `Ricezione in corso...`;
                 setTimeout(decodeImage, 100);
             }
+        }
+
+        function pullHamming74(start) {
+            const b = [];
+            for(let i=0; i<7; i++) b.push(rxBuffer[start+i] || 0);
+
+            const p1 = b[0] ^ b[2] ^ b[4] ^ b[6];
+            const p2 = b[1] ^ b[2] ^ b[5] ^ b[6];
+            const p4 = b[3] ^ b[4] ^ b[5] ^ b[6];
+
+            const syndrome = p1 | (p2 << 1) | (p4 << 2);
+            if (syndrome !== 0) {
+                // Fixa l'errore!
+                b[syndrome - 1] ^= 1;
+            }
+            // Dati in 2, 4, 5, 6
+            return (b[2] << 3) | (b[4] << 2) | (b[5] << 1) | b[6];
         }
 
         function pullBits(start, count) {
@@ -330,28 +376,32 @@
             const imageData = txCtx.getImageData(0, 0, WIDTH, HEIGHT).data;
             bitstream = [];
 
-            // Preamble di sincronizzazione (32 bit alternati)
-            for (let i = 0; i < 32; i++) bitstream.push(i % 2);
+            // Preamble di sincronizzazione (64 bit alternati per alta velocità)
+            for (let i = 0; i < 64; i++) bitstream.push(i % 2);
 
             // Header: Width (8 bits), Height (8 bits)
             pushBits(WIDTH, 8);
             pushBits(HEIGHT, 8);
 
-            for (let i = 0; i < imageData.length; i += 4) {
-                // R, G, B - converti a 4 bit (12 bit per pixel)
-                const r = Math.floor(imageData[i] / 16);
-                const g = Math.floor(imageData[i+1] / 16);
-                const b = Math.floor(imageData[i+2] / 16);
+            for (let y = 0; y < HEIGHT; y++) {
+                // Scanline Start Marker (111111110)
+                for(let k=0; k<8; k++) bitstream.push(1);
+                bitstream.push(0);
 
-                pushBits(r, 4);
-                pushBits(g, 4);
-                pushBits(b, 4);
+                for (let x = 0; x < WIDTH; x++) {
+                    const i = (y * WIDTH + x) * 4;
+                    const r = Math.floor(imageData[i] / 16);
+                    const g = Math.floor(imageData[i+1] / 16);
+                    const b = Math.floor(imageData[i+2] / 16);
 
-                if (i % (WIDTH * 10) === 0) {
-                    const progress = (i / imageData.length) * 100;
-                    txProgressBar.style.width = progress + "%";
-                    await new Promise(r => setTimeout(r, 1));
+                    pushHamming74(r);
+                    pushHamming74(g);
+                    pushHamming74(b);
                 }
+
+                const progress = (y / HEIGHT) * 100;
+                txProgressBar.style.width = progress + "%";
+                if (y % 5 === 0) await new Promise(r => setTimeout(r, 1));
             }
 
             txProgressBar.style.width = "100%";
@@ -368,6 +418,18 @@
             }
         }
 
+        function pushHamming74(d) {
+            const d1 = (d >> 3) & 1;
+            const d2 = (d >> 2) & 1;
+            const d3 = (d >> 1) & 1;
+            const d4 = d & 1;
+            const p1 = d1 ^ d2 ^ d4;
+            const p2 = d1 ^ d3 ^ d4;
+            const p4 = d2 ^ d3 ^ d4;
+            // P1 P2 D1 P4 D2 D3 D4
+            bitstream.push(p1, p2, d1, p4, d2, d3, d4);
+        }
+
         function drawTestPattern() {
             // Color bars
             const colors = ['#ffffff', '#ffff00', '#00ffff', '#00ff00', '#ff00ff', '#ff0000', '#0000ff', '#000000'];
@@ -380,7 +442,7 @@
             // 16-bit Circle (16 colors segments)
             const centerX = WIDTH / 2;
             const centerY = HEIGHT / 2;
-            const radius = 35;
+            const radius = 10;
 
             for (let i = 0; i < 16; i++) {
                 const angleStart = (i * Math.PI * 2) / 16;
